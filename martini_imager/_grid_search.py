@@ -12,6 +12,7 @@ grouped by cell, in ascending particle index within each cell.
 """
 
 import math
+import time
 from collections.abc import Sequence
 from typing import NamedTuple
 
@@ -525,7 +526,11 @@ def count_grid_intersections(
 
 
 def find_grid_intersections(
-    grid_shape: Sequence[int], coords: np.ndarray, radii: np.ndarray, nthreads: int = 1
+    grid_shape: Sequence[int],
+    coords: np.ndarray,
+    radii: np.ndarray,
+    nthreads: int = 1,
+    timings: dict[str, float] | None = None,
 ) -> GridIntersections:
     """
     Find the grid cells whose centres are within the search radius of each coordinate.
@@ -541,6 +546,11 @@ def find_grid_intersections(
         Search radii, shape ``(N,)``, in cell units.
     nthreads : int, optional
         Number of threads, ``-1`` for as many as numba allows.
+    timings : dict, optional
+        If given, the wall-clock times (s) of the steps of the search are stored in it:
+        ``"candidates"`` (listing candidate particles of each grid line, serial),
+        ``"count"`` (counting hits per line, parallel) and ``"fill"`` (recording the
+        hits, parallel).
 
     Returns
     -------
@@ -551,7 +561,9 @@ def find_grid_intersections(
     n_lines = int(np.prod(shape[:-1]))
     with numba_threads(nthreads):
         blocks = n_blocks()
+        t0 = time.perf_counter()
         line_ptr, line_particles = _build_line_candidates(coords, radii, shape)
+        t1 = time.perf_counter()
         line_hits = np.empty(n_lines, dtype=np.int64)
         line_cells_hit = np.empty(n_lines, dtype=np.int64)
         _count_line_hits(
@@ -564,6 +576,7 @@ def find_grid_intersections(
             line_hits,
             line_cells_hit,
         )
+        t2 = time.perf_counter()
         hit_ptr = np.zeros(n_lines + 1, dtype=np.int64)
         np.cumsum(line_hits, out=hit_ptr[1:])
         cell_ptr = np.zeros(n_lines + 1, dtype=np.int64)
@@ -585,4 +598,7 @@ def find_grid_intersections(
                 cell_indices,
                 strides,
             )
+        t3 = time.perf_counter()
+    if timings is not None:
+        timings.update(candidates=t1 - t0, count=t2 - t1, fill=t3 - t2)
     return GridIntersections(intersections, cell_indices, strides)

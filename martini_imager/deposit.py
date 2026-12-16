@@ -10,8 +10,10 @@ particle index) does not depend on the number of threads.
 
 import itertools
 import math
+import time
 from collections.abc import Sequence
 
+import numba
 import numpy as np
 from numba import njit, prange
 
@@ -236,6 +238,7 @@ def _deposit(
     pic_threshold: float,
     max_overlaps: int,
     nthreads: int,
+    verbose: bool,
 ) -> np.ndarray:
     """
     Deposit particles onto a 2D or 3D grid (see :func:`project` and :func:`render`).
@@ -263,12 +266,15 @@ def _deposit(
         Maximum number of particle-cell overlaps per batch.
     nthreads : int
         Number of threads, ``-1`` for as many as numba allows.
+    verbose : bool
+        If ``True``, print the number of batches and the timings of each step.
 
     Returns
     -------
     ~numpy.ndarray
         The grid, in units of weight per unit area (2D) or volume (3D).
     """
+    t_start = time.perf_counter()
     ndim = len(shape)
     shape_arr = np.array([int(n) for n in shape], dtype=np.int64)
     coords = np.asarray(coords, dtype=np.float64)
@@ -295,16 +301,34 @@ def _deposit(
         radii = radii[index]
     grid = np.zeros(tuple(shape_arr), dtype=np.float64)
     loop = _deposit_2d_loop if ndim == 2 else _deposit_3d_loop
+    t_prep = time.perf_counter()
     counts = count_grid_intersections(shape_arr, x, radii, nthreads=nthreads)
+    batches = _batches(counts, max_overlaps)
+    t_count = time.perf_counter()
     with numba_threads(nthreads):
-        for batch in _batches(counts, max_overlaps):
+        threads = numba.get_num_threads()
+        if verbose:
+            print(
+                f"Depositing {npart} particles ({x.shape[0] - npart} periodic ghosts, "
+                f"{np.count_nonzero(is_pic)} particle-in-cell) on a {shape_arr.tolist()} "
+                f"grid with {threads} threads: {int(counts.sum())} overlaps in "
+                f"{len(batches)} batch(es)."
+            )
+            print(
+                f"  Setup {t_prep - t_start:.3f}s, counting overlaps "
+                f"{t_count - t_prep:.3f}s."
+            )
+        for b, batch in enumerate(batches):
             if counts[batch].sum() == 0:
                 continue
+            t0 = time.perf_counter()
             bx = np.ascontiguousarray(x[batch])
             bindex = index[batch]
+            timings: dict[str, float] = {}
             hits = find_grid_intersections(
-                shape_arr, bx, radii[batch], nthreads=nthreads
+                shape_arr, bx, radii[batch], nthreads=nthreads, timings=timings
             )
+            t1 = time.perf_counter()
             loop(
                 grid,
                 np.ascontiguousarray(weights[bindex]),
@@ -316,7 +340,26 @@ def _deposit(
                 hits.strides,
                 balanced_blocks(np.diff(hits.strides, axis=1)[:, 0] + 1, n_blocks()),
             )
+            t2 = time.perf_counter()
+            if verbose:
+                print(
+                    f"  Batch {b + 1}/{len(batches)}: "
+                    f"{batch.stop - batch.start} particles, "
+                    f"{hits.intersections.size} overlaps. Search {t1 - t0:.3f}s "
+                    f"(candidates {timings['candidates']:.3f}s [serial], count "
+                    f"{timings['count']:.3f}s, fill {timings['fill']:.3f}s), "
+                    f"deposit {t2 - t1:.3f}s."
+                )
     grid /= cell_size**ndim
+    if verbose:
+        try:
+            layer = numba.threading_layer()
+        except ValueError:  # no parallel region has run yet
+            layer = "unknown"
+        print(
+            f"  Total {time.perf_counter() - t_start:.3f}s (numba threading layer: "
+            f"{layer})."
+        )
     return grid
 
 
@@ -332,6 +375,7 @@ def project(
     pic_threshold: float = DEFAULT_PIC_THRESHOLD_2D,
     max_overlaps: int = DEFAULT_MAX_OVERLAPS,
     nthreads: int = 1,
+    verbose: bool = False,
 ) -> np.ndarray:
     """
     Project particles along the third axis onto an image.
@@ -364,6 +408,8 @@ def project(
         Maximum number of particle-pixel overlaps per batch, limiting memory use.
     nthreads : int, optional
         Number of threads, ``-1`` for as many as numba allows.
+    verbose : bool, optional
+        If ``True``, print the number of batches and the timings of each step.
 
     Returns
     -------
@@ -383,6 +429,7 @@ def project(
         pic_threshold,
         max_overlaps,
         nthreads,
+        verbose,
     )
 
 
@@ -398,6 +445,7 @@ def render(
     pic_threshold: float = DEFAULT_PIC_THRESHOLD_3D,
     max_overlaps: int = DEFAULT_MAX_OVERLAPS,
     nthreads: int = 1,
+    verbose: bool = False,
 ) -> np.ndarray:
     """
     Deposit particles onto a 3D grid.
@@ -429,6 +477,8 @@ def render(
         Maximum number of particle-cell overlaps per batch, limiting memory use.
     nthreads : int, optional
         Number of threads, ``-1`` for as many as numba allows.
+    verbose : bool, optional
+        If ``True``, print the number of batches and the timings of each step.
 
     Returns
     -------
@@ -448,4 +498,5 @@ def render(
         pic_threshold,
         max_overlaps,
         nthreads,
+        verbose,
     )
