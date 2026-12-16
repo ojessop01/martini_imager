@@ -346,7 +346,7 @@ def _deposit(
                     f"  Batch {b + 1}/{len(batches)}: "
                     f"{batch.stop - batch.start} particles, "
                     f"{hits.intersections.size} overlaps. Search {t1 - t0:.3f}s "
-                    f"(candidates {timings['candidates']:.3f}s [serial], count "
+                    f"(candidates {timings['candidates']:.3f}s, count "
                     f"{timings['count']:.3f}s, fill {timings['fill']:.3f}s), "
                     f"deposit {t2 - t1:.3f}s."
                 )

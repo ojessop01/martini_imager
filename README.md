@@ -13,7 +13,8 @@ Thread-safe deposition of SPH particles onto 2D images (`project`) and 3D grids
 2. **Cell-parallel deposition** (`deposit.py`). Blocks of cells (balanced by their
    number of overlaps) are processed in parallel. Each cell is written by one thread
    only, so no atomics or per-thread grids are needed. Summation within a cell is in
-   ascending particle index, so results are bitwise identical for any `nthreads`.
+   ascending particle index, so results are bitwise identical for any `nthreads`
+   (but not for different batching, which changes the rounding at the ~1e-14 level).
 3. **Batching.** Particles are split into batches of at most `max_overlaps` overlaps
    (counted in advance), which limits the memory of the overlap arrays.
 

@@ -13,6 +13,7 @@ from martini_imager import (
     project,
     render,
 )
+from martini_imager._grid_search import _build_line_candidates, balanced_blocks
 from martini_imager.kernels import cubic_spline_2d, cubic_spline_3d, pic_2d, pic_3d
 
 
@@ -120,13 +121,14 @@ def test_periodic(func):
 
 @pytest.mark.parametrize("func", (project, render))
 def test_batching(particles, func):
-    """Small batches give the same result as one batch."""
+    """Small batches give the same result as one batch (up to rounding)."""
     coords, h, weights = particles
     ndim = 2 if func is project else 3
     kwargs = {"origin": (0.0,) * ndim, "cell_size": 0.5, "shape": (20, 16, 12)[:ndim]}
     one = func(coords, h, weights, **kwargs)
     many = func(coords, h, weights, max_overlaps=50, **kwargs)
-    assert np.array_equal(one, many)
+    # (each batch's partial sums are added separately, changing the rounding)
+    np.testing.assert_allclose(many, one, rtol=1e-12, atol=1e-14 * one.max())
 
 
 @pytest.mark.parametrize("func", (project, render))
@@ -163,3 +165,19 @@ def test_pic_threshold_accuracy(func, threshold):
         coords = np.array([[6.0, 6.0, 6.0]])
         coords[0, :ndim] += np.array(offset)
         assert func(coords, h, **kwargs).sum() == pytest.approx(1.0, abs=0.01)
+
+
+@pytest.mark.parametrize("ndim", (2, 3))
+def test_line_candidates_blocking(ndim):
+    """Candidate lists are identical (incl. order) for any division into blocks."""
+    rng = np.random.default_rng(3)
+    shape = np.array((17, 13, 11)[:ndim], dtype=np.int64)
+    coords = rng.uniform(-2, 15, size=(3000, ndim))
+    radii = rng.uniform(0.1, 4.0, size=3000)
+    reference = _build_line_candidates(coords, radii, shape, np.array([0, 3000]))
+    for n in (2, 7, 64):
+        result = _build_line_candidates(
+            coords, radii, shape, balanced_blocks(np.ones(3000), n)
+        )
+        assert np.array_equal(result[0], reference[0])
+        assert np.array_equal(result[1], reference[1])

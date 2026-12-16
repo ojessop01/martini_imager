@@ -195,12 +195,21 @@ def _candidate_lines(
     return i * shape[1] + j0, i * shape[1] + j1
 
 
-@njit(cache=True)
+@njit(parallel=True, cache=True)
 def _build_line_candidates(
-    coords: np.ndarray, radii: np.ndarray, shape: np.ndarray
+    coords: np.ndarray,
+    radii: np.ndarray,
+    shape: np.ndarray,
+    particle_blocks: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     List the candidate particles for each grid line.
+
+    Candidates are particles whose search radius may intersect the line; the exact
+    intersection (possibly empty) is found later. Particles are processed in parallel in
+    contiguous blocks, each with private per-line counters, so there are no write
+    conflicts. Each block writes its particles to its own slots in each line's list, in
+    block order, so the lists are in ascending particle order regardless of the blocks.
 
     Parameters
     ----------
@@ -210,6 +219,10 @@ def _build_line_candidates(
         Search radii, shape ``(N,)``, in cell units.
     shape : ~numpy.ndarray
         Number of cells along each axis (length 2 or 3).
+    particle_blocks : ~numpy.ndarray
+        Particles are processed in parallel in blocks
+        ``particle_blocks[b]:particle_blocks[b + 1]``. Memory use is proportional to
+        the number of blocks times the number of lines.
 
     Returns
     -------
@@ -219,29 +232,68 @@ def _build_line_candidates(
     """
     ndim = shape.size
     n_lines = shape[0] if ndim == 2 else shape[0] * shape[1]
-    # a particle's candidate lines are contiguous in each row of the first axis, so
-    # counts are accumulated as differences:
-    candidate_diff = np.zeros(n_lines + 1, dtype=np.int64)
-    for p in range(coords.shape[0]):
-        i0, i1 = _candidate_rows(p, coords, radii, shape)
-        for i in range(i0, i1 + 1):
-            first, last = _candidate_lines(p, i, coords, radii, shape)
-            if last >= first:
-                candidate_diff[first] += 1
-                candidate_diff[last + 1] -= 1
+    nb = particle_blocks.size - 1
+    # per-block counts of candidates per line, later each block's offset within lines:
+    block_counts = np.zeros((nb, n_lines + 1), dtype=np.int64)
+    for b in prange(nb):
+        diff = block_counts[b]
+        # a particle's candidate lines are contiguous in each row of the first axis, so
+        # counts are accumulated as differences:
+        for p in range(particle_blocks[b], particle_blocks[b + 1]):
+            i0, i1 = _candidate_rows(p, coords, radii, shape)
+            for i in range(i0, i1 + 1):
+                first, last = _candidate_lines(p, i, coords, radii, shape)
+                if last >= first:
+                    diff[first] += 1
+                    diff[last + 1] -= 1
+        running = 0
+        for line in range(n_lines):
+            running += diff[line]
+            diff[line] = running
+    line_totals = np.empty(n_lines, dtype=np.int64)
+    for line in prange(n_lines):
+        running = 0
+        for b in range(nb):
+            count = block_counts[b, line]
+            block_counts[b, line] = running
+            running += count
+        line_totals[line] = running
     line_ptr = np.zeros(n_lines + 1, dtype=np.int64)
-    line_ptr[1:] = np.cumsum(candidate_diff[:-1])
-    line_ptr[1:] = np.cumsum(line_ptr[1:])
+    line_ptr[1:] = np.cumsum(line_totals)
     line_particles = np.empty(line_ptr[-1], dtype=np.int32)
-    next_slot = line_ptr[:-1].copy()
-    for p in range(coords.shape[0]):
-        i0, i1 = _candidate_rows(p, coords, radii, shape)
-        for i in range(i0, i1 + 1):
-            first, last = _candidate_lines(p, i, coords, radii, shape)
-            for line in range(first, last + 1):
-                line_particles[next_slot[line]] = p
-                next_slot[line] += 1
+    for b in prange(nb):
+        cursor = block_counts[b]
+        for p in range(particle_blocks[b], particle_blocks[b + 1]):
+            i0, i1 = _candidate_rows(p, coords, radii, shape)
+            for i in range(i0, i1 + 1):
+                first, last = _candidate_lines(p, i, coords, radii, shape)
+                for line in range(first, last + 1):
+                    line_particles[line_ptr[line] + cursor[line]] = p
+                    cursor[line] += 1
     return line_ptr, line_particles
+
+
+def _particle_blocks(radii: np.ndarray, ndim: int, n: int) -> np.ndarray:
+    """
+    Divide particles into blocks of similar work for :func:`_build_line_candidates`.
+
+    The work of a particle is roughly its number of candidate lines.
+
+    Parameters
+    ----------
+    radii : ~numpy.ndarray
+        Search radii, in cell units.
+    ndim : int
+        Number of dimensions of the grid.
+    n : int
+        Target number of blocks.
+
+    Returns
+    -------
+    ~numpy.ndarray
+        Block edges, see :func:`balanced_blocks`.
+    """
+    return balanced_blocks((2 * radii + 1) ** (ndim - 1), n)
 
 
 @njit(cache=True, inline="always")
@@ -548,7 +600,7 @@ def find_grid_intersections(
         Number of threads, ``-1`` for as many as numba allows.
     timings : dict, optional
         If given, the wall-clock times (s) of the steps of the search are stored in it:
-        ``"candidates"`` (listing candidate particles of each grid line, serial),
+        ``"candidates"`` (listing candidate particles of each grid line),
         ``"count"`` (counting hits per line, parallel) and ``"fill"`` (recording the
         hits, parallel).
 
@@ -562,7 +614,12 @@ def find_grid_intersections(
     with numba_threads(nthreads):
         blocks = n_blocks()
         t0 = time.perf_counter()
-        line_ptr, line_particles = _build_line_candidates(coords, radii, shape)
+        line_ptr, line_particles = _build_line_candidates(
+            coords,
+            radii,
+            shape,
+            _particle_blocks(radii, shape.size, numba.get_num_threads()),
+        )
         t1 = time.perf_counter()
         line_hits = np.empty(n_lines, dtype=np.int64)
         line_cells_hit = np.empty(n_lines, dtype=np.int64)
