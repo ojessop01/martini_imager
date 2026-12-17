@@ -7,16 +7,26 @@ Thread-safe deposition of SPH particles onto 2D images (`project`) and 3D grids
 
 1. **Grid-first overlap search** (`_grid_search.py`, ported from `martini._grid_search`).
    The grid is treated as lines along its last axis. A particle's search sphere meets a
-   line in a contiguous interval of cells, found from the chord half-width. Overlaps are
-   counted per line, then written out grouped by cell, with lines processed in parallel.
-   No tree is built.
-2. **Cell-parallel deposition** (`deposit.py`). Blocks of cells (balanced by their
-   number of overlaps) are processed in parallel. Each cell is written by one thread
-   only, so no atomics or per-thread grids are needed. Summation within a cell is in
-   ascending particle index, so results are bitwise identical for any `nthreads`
-   (but not for different batching, which changes the rounding at the ~1e-14 level).
+   line in a contiguous interval of cells, found from the chord half-width. The
+   candidate particles of each line are listed first (in parallel over particles, with
+   private per-line counters, so the lists are in ascending particle order). No tree is
+   built.
+2. **Line-parallel deposition** (`deposit.py`). Each line is processed by one thread, in
+   three passes over its candidates: count the overlaps of each cell, list the
+   overlapping particles grouped by cell (in a thread-local buffer), and sum the
+   kernel-weighted weights in each cell. Each cell is written by one thread only, so no
+   atomics or per-thread grids are needed. Summation within a cell is in ascending
+   particle index, so results are bitwise identical for any `nthreads` (but not for
+   different batching, which changes the rounding at the ~1e-14 level). The overlaps
+   are never stored for the whole grid, so memory use is set by the candidate lists.
 3. **Batching.** Particles are split into batches of at most `max_overlaps` overlaps
-   (counted in advance), which limits the memory of the overlap arrays.
+   (counted in advance), which limits the memory of the candidate lists and of the
+   per-thread buffers.
+4. **Load balancing.** numba's `prange` splits work statically between threads, which
+   is slow on CPUs with performance and efficiency cores, or when work is uneven
+   (clustered particles). Instead, threads claim blocks of work (particles or lines)
+   from a shared atomic counter (`_atomic.py`) as they finish. The setup (unit
+   conversion, periodic ghosts) is also parallel.
 
 ## Conventions
 
@@ -73,6 +83,10 @@ A mass-weighted mean of a field `f` is `project(..., masses * f) / project(..., 
 
 ## Notes
 
+- Memory use beyond the inputs, for ~5e7 particles with ~4e9 overlaps (2D), is about
+  3.7 GB with the default `max_overlaps` (2^28, 15 batches) and 5.3 GB in one batch
+  (2^32); about 2 GB of that is the particle data in cell units. Batching adds little
+  run time.
 - The compiled functions are cached (`cache=True`). numba doesn't invalidate the cache
   of `deposit.py` when the inlined kernels in `kernels.py` change, so delete the
   `__pycache__` directories after editing the kernels.

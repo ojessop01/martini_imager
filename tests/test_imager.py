@@ -2,8 +2,10 @@
 
 import itertools
 
+import numba
 import numpy as np
 import pytest
+from numba import njit, prange
 from scipy.integrate import quad
 
 from martini_imager import (
@@ -13,8 +15,24 @@ from martini_imager import (
     project,
     render,
 )
-from martini_imager._grid_search import _build_line_candidates, balanced_blocks
+from martini_imager._atomic import atomic_fetch_add
+from martini_imager._grid_search import _build_line_candidates, _cumsum, balanced_blocks
+from martini_imager._threads import numba_threads
 from martini_imager.kernels import cubic_spline_2d, cubic_spline_3d, pic_2d, pic_3d
+
+
+@njit(parallel=True)
+def _claim_blocks(n_blocks: int, n_workers: int) -> np.ndarray:
+    """Claim blocks from an atomic counter in parallel, counting the claims of each."""
+    claims = np.zeros(n_blocks, dtype=np.int64)
+    next_block = np.zeros(1, dtype=np.int64)
+    for _ in prange(n_workers):
+        while True:
+            b = atomic_fetch_add(next_block, 1)
+            if b >= n_blocks:
+                break
+            claims[b] += 1
+    return claims
 
 
 def _brute_force(coords, h, weights, origin, cell_size, shape, pic_threshold):
@@ -174,10 +192,45 @@ def test_line_candidates_blocking(ndim):
     shape = np.array((17, 13, 11)[:ndim], dtype=np.int64)
     coords = rng.uniform(-2, 15, size=(3000, ndim))
     radii = rng.uniform(0.1, 4.0, size=3000)
-    reference = _build_line_candidates(coords, radii, shape, np.array([0, 3000]))
+    reference = _build_line_candidates(coords, radii, shape, np.array([0, 3000]), 1)
     for n in (2, 7, 64):
         result = _build_line_candidates(
-            coords, radii, shape, balanced_blocks(np.ones(3000), n)
+            coords, radii, shape, balanced_blocks(np.ones(3000), n), 4
         )
         assert np.array_equal(result[0], reference[0])
         assert np.array_equal(result[1], reference[1])
+
+
+@pytest.mark.parametrize("func", (project, render))
+def test_large_kernels(func):
+    """Kernels much larger than the cells (thread-local buffers must grow)."""
+    rng = np.random.default_rng(4)
+    ndim = 2 if func is project else 3
+    shape = (40, 40) if ndim == 2 else (16, 16, 16)
+    coords = rng.uniform(0, shape[0], size=(30, 3))
+    h = rng.uniform(2.0, 10.0, size=30)  # H ~ 4-18 cells
+    weights = rng.uniform(0.5, 2.0, size=30)
+    kwargs = {"origin": (0.0,) * ndim, "cell_size": 1.0, "shape": shape}
+    threshold = DEFAULT_PIC_THRESHOLD_2D if ndim == 2 else DEFAULT_PIC_THRESHOLD_3D
+    expected = _brute_force(coords, h, weights, kwargs["origin"], 1.0, shape, threshold)
+    serial = func(coords, h, weights, nthreads=1, **kwargs)
+    np.testing.assert_allclose(serial, expected, rtol=1e-12, atol=1e-14)
+    assert np.array_equal(func(coords, h, weights, nthreads=4, **kwargs), serial)
+
+
+@pytest.mark.parametrize("n_chunks", (1, 3, 8, 50))
+def test_cumsum(n_chunks):
+    """The parallel cumulative sum is exact for integers, and close for floats."""
+    rng = np.random.default_rng(5)
+    ints = rng.integers(0, 1000, size=1001)
+    assert np.array_equal(_cumsum(ints, n_chunks), np.cumsum(ints))
+    floats = rng.uniform(0, 1, size=1001)
+    np.testing.assert_allclose(_cumsum(floats, n_chunks), np.cumsum(floats), rtol=1e-12)
+    assert _cumsum(np.zeros(0, dtype=np.int64), n_chunks).size == 0
+
+
+def test_atomic_fetch_add():
+    """Each block of work is claimed by exactly one thread."""
+    with numba_threads(4):
+        for _ in range(20):
+            assert np.all(_claim_blocks(10000, numba.get_num_threads()) == 1)
