@@ -158,6 +158,17 @@ Each entry is one warmed call including coordinate preparation and
 deposition, excluding snapshot loading and JIT compilation. No other
 compute steps were active on the node when the benchmark runs started.
 
+At 32 threads, `project_tiled` was 1.29× faster than `project` on L25m6
+and 1.81× faster on L25m5. The two panels use different time scales.
+
+![Wall time for MARTINI and tiled projections from 4 to 32 threads. Tiled took less time at every measured thread count on both snapshots.](docs/runtime.png)
+
+The speedup curves divide each method's own four-thread time by its time
+at the indicated thread count. The dashed line shows ideal linear scaling.
+MARTINI scaled slightly better on L25m6, while tiled scaled better on L25m5.
+
+![Speedup from 4 to 32 threads. On L25m6 MARTINI reached 7.42× and tiled 6.92×. On L25m5 MARTINI reached 7.08× and tiled 7.73×.](docs/speedup.png)
+
 | Threads | L25m6 `project` | L25m6 `project_tiled` | L25m5 `project` | L25m5 `project_tiled` |
 | ---: | ---: | ---: | ---: | ---: |
 | 4 | 59.08 | 42.56 | 187.24 | 112.81 |
