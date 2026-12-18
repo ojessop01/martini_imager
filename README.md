@@ -97,3 +97,41 @@ A mass-weighted mean of a field `f` is `project(..., masses * f) / project(..., 
 ## Tests
 
 `python -m pytest tests`
+
+## Tiled comparison
+
+This branch adds `project_tiled` and `render_tiled` alongside the original
+`project` and `render`. Pass the same particle arrays, grid origin, cell
+size, periodic setting and thread count to compare the deposition methods.
+
+```python
+from martini_imager import project, project_tiled
+
+options = dict(origin=(0, 0), cell_size=1 / 512, shape=(512, 512),
+               periodic=True, nthreads=16)
+reference = project(coords, h, masses, **options)
+cubic = project_tiled(coords, h, masses, **options, verbose=True)
+wendland = project_tiled(coords, h, masses, **options, kernel="wendland_c2")
+```
+
+Use `render` and `render_tiled` with a three-element origin and shape for
+the corresponding volume comparison.
+
+- `kernel="cubic_spline"` is the default. It calls MARTINI's own cubic
+  spline functions, including the analytic line-of-sight integral, and
+  uses its float64 output and particle-in-cell thresholds. Floating-point
+  sums can differ because contributions are accumulated in a different order.
+- `kernel="wendland_c2"` uses the optimised tilescatter implementation with
+  float32 voxels, its own single-cell cutoff, and float64 projection sums.
+  The projection samples periodically along a line-of-sight domain starting
+  at z = 0 and as deep as the image is wide. The third coordinate sets the
+  phase within that domain. With two coordinate columns, particles are
+  placed at mid-depth. Both projections return weight per unit area.
+- The tiled entry points support square images and cubic grids. They process
+  particles in input order, so keep the spatial ordering of SWIFT snapshots.
+  `verbose=True` prints deposition-stage timings. Use `timings={}` to collect
+  them in a dictionary, and time the whole call to include coordinate setup.
+
+The vendored code under `martini_imager/_wendland` derives from
+[tilescatter](https://github.com/ojessop01/tilescatter) and is distributed
+under LGPL-3.0-or-later. See `COPYING` and `COPYING.LESSER`.
