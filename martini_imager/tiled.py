@@ -6,6 +6,7 @@ import numpy as np
 from numba import get_num_threads
 
 from . import _wendland
+from ._project_tiles import project_tiles
 from ._threads import numba_threads
 from ._tiled_cubic import tiled
 from .deposit import _as_1d
@@ -39,6 +40,13 @@ def _render(
     if coords.ndim != 2 or coords.shape[1] < dim:
         raise ValueError("coords must have one column per grid axis")
     n = shape[0]
+    if dim == 2 and kernel == "cubic_spline":
+        # Project directly in pixel coordinates. The parallel preparation pass
+        # wraps positions and builds the block masks without a dummy z array.
+        return project_tiles(
+            coords, h, weights, origin, cell_size, n, periodic,
+            pic_threshold, nthreads, verbose, timings,
+        )
     extent = n * cell_size
     lengths = np.broadcast_to(_as_1d(h, len(coords), "h"), (len(coords),)) / extent
     weights = np.broadcast_to(

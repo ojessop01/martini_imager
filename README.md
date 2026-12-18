@@ -110,7 +110,9 @@ from martini_imager import project, project_tiled
 options = dict(origin=(0, 0), cell_size=1 / 512, shape=(512, 512),
                periodic=True, nthreads=16)
 reference = project(coords, h, masses, **options)
-cubic = project_tiled(coords, h, masses, **options, verbose=True)
+stats = {}
+cubic = project_tiled(coords, h, masses, **options, timings=stats)
+print(stats["spatial_index"], stats["deposit"])
 wendland = project_tiled(coords, h, masses, **options, kernel="wendland_c2")
 ```
 
@@ -129,8 +131,48 @@ the corresponding volume comparison.
   placed at mid-depth. Both projections return weight per unit area.
 - The tiled entry points support square images and cubic grids. They process
   particles in input order, so keep the spatial ordering of SWIFT snapshots.
-  `verbose=True` prints deposition-stage timings. Use `timings={}` to collect
-  them in a dictionary, and time the whole call to include coordinate setup.
+  `verbose=True` prints stage timings in seconds. Time the whole call for
+  comparisons across methods.
+
+### How the tiled cubic-spline projection works
+
+1. **Prepare particles in parallel.** Each worker converts a block of 256
+   particles to pixel coordinates, wraps periodic positions and records the
+   strips of the image that their kernels can reach. Two 64-bit masks per
+   block encode the x and y strips, including disjoint strips at opposite
+   edges of a periodic box. This work appears under `spatial_index`.
+2. **Assign tiles dynamically.** Workers claim 64 × 64 pixel tiles from a
+   shared counter as they finish. Each tile has a single writer, so only
+   the counter needs an atomic update.
+3. **Deposit in input order.** A worker skips blocks whose masks miss its
+   tile. For each remaining kernel it finds the interval of pixels inside
+   the support circle on each row and evaluates `cubic_spline_2d` there.
+   This keeps the summation order within a pixel independent of scheduling.
+
+### Projection benchmarks
+
+Elapsed seconds for a periodic 1024² gas-mass projection on COSMA's mad11
+(Intel Xeon 6756E). Both methods used the same analytic cubic spline,
+float64 accumulation and a particle-in-cell threshold of 1.70 pixels.
+Each entry is one warmed call including coordinate preparation and
+deposition, excluding snapshot loading and JIT compilation. No other
+compute steps were active on the node when the benchmark runs started.
+
+| Threads | L25m6 `project` | L25m6 `project_tiled` | L25m5 `project` | L25m5 `project_tiled` |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 59.08 | 42.56 | 187.24 | 112.81 |
+| 8 | 29.84 | 22.17 | 94.62 | 56.62 |
+| 16 | 15.38 | 11.62 | 49.88 | 29.06 |
+| 24 | 10.52 | 7.92 | 34.28 | 19.50 |
+| 32 | 7.96 | 6.15 | 26.44 | 14.59 |
+
+The COLIBRE snapshots were L25m6 Thermal at z = 0 (49.9 million gas
+particles) and L25m5 FID_VREL10 at z = 5 (424.5 million). Across the ten
+comparisons, the sum of absolute pixel differences divided by the sum of
+absolute reference pixel values was at most 2.1 × 10⁻¹⁵. The reference
+was [upstream `project`](https://github.com/kyleaoman/martini_imager/tree/0d7577d627af1a9fe0366b5a9ce62b492339e279).
+
+### Attribution
 
 The vendored code under `martini_imager/_wendland` derives from
 [tilescatter](https://github.com/ojessop01/tilescatter) and is distributed
