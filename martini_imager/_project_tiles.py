@@ -1,4 +1,4 @@
-"""Parallel preparation and dynamic tile scheduling for the M4 projection."""
+"""Parallel preparation and dynamic tile scheduling for M4 images and volumes."""
 
 import math
 
@@ -7,6 +7,7 @@ from numba import get_num_threads, njit, prange
 
 from ._atomic import atomic_fetch_add
 from ._threads import numba_threads
+from ._tiled_cubic import deposit_column
 from ._wendland._scatter import _interval_mask
 from ._wendland._timing import report, stamp, start
 from .kernels import KERNEL_GAMMA, cubic_spline_2d
@@ -34,7 +35,8 @@ def _mask(position, radius, n, width, periodic):
 @njit(cache=True, parallel=True)
 def _prepare(coords, h, weights, origin, step, n, periodic, threshold, width):
     count = len(coords)
-    particles = np.empty((count, 4), dtype=np.float64)
+    volume = len(origin) == 3
+    particles = np.empty((count, 5 if volume else 4), dtype=np.float64)
     blocks = (count + _BLOCK - 1) // _BLOCK
     masks = np.empty((blocks, 2), dtype=np.uint64)
     errors = np.zeros(blocks, dtype=np.uint8)
@@ -55,6 +57,14 @@ def _prepare(coords, h, weights, origin, step, n, periodic, threshold, width):
                     x %= n
                 if y < 0 or y >= n:
                     y %= n
+            if volume:
+                z = (coords[p, 2] - origin[2]) / step
+                if not math.isfinite(z):
+                    errors[block] = 1
+                    continue
+                if periodic and (z < 0 or z >= n):
+                    z %= n
+                particles[p, 4] = z - 0.5
             x -= 0.5
             y -= 0.5
             # A negative radius tags a point particle. Include its containing
@@ -81,11 +91,17 @@ def _deposit_tile(grid, particles, masks, width, periodic, x0, x1, y0, y1):
         if not (masks[b, 0] & mx and masks[b, 1] & my):
             continue
         for p in range(b * _BLOCK, min(len(particles), (b + 1) * _BLOCK)):
-            x, y, radius, mass = particles[p]
+            x, y = particles[p, 0], particles[p, 1]
+            radius, mass = particles[p, 2], particles[p, 3]
             if radius < 0:
                 i, j = math.floor(x + 0.5), math.floor(y + 0.5)
                 if x0 <= i < x1 and y0 <= j < y1:
-                    grid[i, j] += mass
+                    if grid.ndim == 2:
+                        grid[i, j] += mass
+                    else:
+                        k = math.floor(particles[p, 4] + 0.5)
+                        if 0 <= k < n:
+                            grid[i, j, k] += mass
                 continue
 
             # Clip periodic copies once per tile, keeping the pixel loop contiguous.
@@ -111,11 +127,18 @@ def _deposit_tile(grid, particles, masks, width, periodic, x0, x1, y0, y1):
                         half = math.sqrt(remaining)
                         for j in range(max(y0, math.ceil(py - half)),
                                        min(y1, math.floor(py + half) + 1)):
-                            grid[i, j] += mass * cubic_spline_2d(dx, py - j, radius)
+                            if grid.ndim == 2:
+                                grid[i, j] += mass * cubic_spline_2d(dx, py - j, radius)
+                            else:
+                                deposit_column(
+                                    grid, i, j, dx, py - j, particles[p, 4],
+                                    radius, mass, remaining, periodic,
+                                )
 
 
 @njit(cache=True, parallel=True)
-def _project(coords, h, weights, origin, step, n, periodic, threshold, threads, marks):
+def _project(coords, h, weights, origin, step, shape, periodic, threshold, threads, marks):
+    n = shape[0]
     stamp(marks, 1)
     width = (n + 63) // 64
     particles, masks, errors = _prepare(coords, h, weights, origin, step, n,
@@ -123,9 +146,11 @@ def _project(coords, h, weights, origin, step, n, periodic, threshold, threads, 
     if np.any(errors):
         raise ValueError("expected finite positions and nonnegative finite h with periodic support within the box")
     stamp(marks, 2)
-    grid = np.zeros((n, n), dtype=np.float64)
+    grid = np.zeros(shape, dtype=np.float64)
     stamp(marks, 3)
-    rows = (n + _TILE - 1) // _TILE
+    # Smaller volume tiles give dense regions more opportunities to share work.
+    tile_size = _TILE if grid.ndim == 2 else 32
+    rows = (n + tile_size - 1) // tile_size
     counter = np.zeros(1, dtype=np.int64)
     # Only tile assignment is shared. Each pixel sees particles in input order.
     for worker in prange(min(threads, rows * rows)):
@@ -133,22 +158,22 @@ def _project(coords, h, weights, origin, step, n, periodic, threshold, threads, 
             tile = atomic_fetch_add(counter, 1)
             if tile >= rows * rows:
                 break
-            x0, y0 = (tile // rows) * _TILE, (tile % rows) * _TILE
+            x0, y0 = (tile // rows) * tile_size, (tile % rows) * tile_size
             _deposit_tile(grid, particles, masks, width, periodic,
-                          x0, min(n, x0 + _TILE), y0, min(n, y0 + _TILE))
+                          x0, min(n, x0 + tile_size), y0, min(n, y0 + tile_size))
     stamp(marks, 4)
-    grid /= step**2
+    grid /= step**grid.ndim
     return grid
 
 
-def project_tiles(coords, h, weights, origin, cell_size, n, periodic,
+def project_tiles(coords, h, weights, origin, cell_size, shape, periodic,
                   pic_threshold, nthreads, verbose, timings):
     labels = ("dispatch", "spatial_index", "grid_init", "deposit", "normalize")
     marks = start(labels, verbose, timings)
     lengths = _property(h, len(coords), "h")
     masses = _property(1.0 if weights is None else weights, len(coords), "weights")
     with numba_threads(nthreads):
-        grid = _project(coords, lengths, masses, origin, float(cell_size), n,
+        grid = _project(coords, lengths, masses, origin, float(cell_size), shape,
                         periodic, float(pic_threshold), get_num_threads(), marks)
     report(marks, labels, verbose, timings)
     return grid

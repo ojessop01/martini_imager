@@ -183,6 +183,52 @@ comparisons, the sum of absolute pixel differences divided by the sum of
 absolute reference pixel values was at most 2.1 × 10⁻¹⁵. The reference
 was [upstream `project`](https://github.com/kyleaoman/martini_imager/tree/0d7577d627af1a9fe0366b5a9ce62b492339e279).
 
+### Volume benchmarks
+
+These runs use the same COLIBRE snapshots and mad11 CPU as the projection
+benchmarks. Each point is one warmed call to `render` or `render_tiled`
+on a periodic 512³ grid, including particle preparation and deposition.
+Both methods sample the 3D cubic spline at voxel centres, accumulate in
+float64 and use a particle-in-cell threshold of 1.87 cells.
+
+At 32 threads, tiled rendering took 3.66 s versus 8.72 s on L25m6,
+and 3.83 s versus 16.60 s on L25m5. Across all ten runs, the sum of
+absolute voxel differences divided by the sum of absolute reference
+values was below 1.3 × 10⁻¹⁷. The reference for each box was the
+32-thread MARTINI volume. No other compute steps were active on mad11
+when either sweep started.
+
+The previous implementation assigned one fixed slab to each worker.
+The current version prepares particles in parallel and assigns 32 × 32
+tiles dynamically. Each tile owns complete columns along z. The inner
+loop visits only the segment of each column inside the kernel sphere,
+splitting at periodic boundaries to keep writes contiguous.
+
+![Previous slab and current tiled volume times. At 32 threads the L25m5 time fell from 62.05 to 3.83 seconds.](docs/volume-before-after.png)
+
+![Wall time for MARTINI and tiled 512³ volume rendering on L25m6 and L25m5, from 4 to 32 threads.](docs/volume-runtime.png)
+
+Each curve below uses its own four-thread time as the baseline. The
+dashed line shows how speed would increase with perfect parallel scaling.
+
+![Volume rendering speedup relative to four threads for both methods and both COLIBRE snapshots.](docs/volume-scaling.png)
+
+### Throughput and relative performance
+
+Throughput counts input gas particles per second. Each particle can
+contribute to many pixels or voxels, so the amount of work per particle
+depends on the snapshot, resolution and kernel.
+
+![Million gas particles per second for 1024² projections with MARTINI and tiled deposition.](docs/projection-throughput.png)
+
+![Million gas particles per second for 512³ volumes with MARTINI and tiled deposition.](docs/volume-throughput.png)
+
+The time ratio compares the methods at the **same thread count**. Above
+the dashed line, tiled is faster. Below it, MARTINI is faster. A ratio
+of 2 means tiled takes half as long.
+
+![Ratio of MARTINI wall time to tiled wall time for projection and volume rendering on both snapshots.](docs/relative-speed.png)
+
 ### Attribution
 
 The vendored code under `martini_imager/_wendland` derives from

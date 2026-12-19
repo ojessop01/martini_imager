@@ -3,14 +3,12 @@
 from operator import index
 
 import numpy as np
-from numba import get_num_threads
 
 from . import _wendland
 from ._project_tiles import project_tiles
 from ._threads import numba_threads
-from ._tiled_cubic import tiled
 from .deposit import _as_1d
-from .kernels import DEFAULT_PIC_THRESHOLD_2D, DEFAULT_PIC_THRESHOLD_3D, KERNEL_GAMMA
+from .kernels import DEFAULT_PIC_THRESHOLD_2D, DEFAULT_PIC_THRESHOLD_3D
 
 
 def _render(
@@ -40,13 +38,14 @@ def _render(
     if coords.ndim != 2 or coords.shape[1] < dim:
         raise ValueError("coords must have one column per grid axis")
     n = shape[0]
-    if dim == 2 and kernel == "cubic_spline":
-        # Project directly in pixel coordinates. The parallel preparation pass
-        # wraps positions and builds the block masks without a dummy z array.
+    if kernel == "cubic_spline":
+        # The shape tuple lets Numba specialise the shared tile loop by dimension.
         return project_tiles(
-            coords, h, weights, origin, cell_size, n, periodic,
+            coords, h, weights, origin, cell_size, shape, periodic,
             pic_threshold, nthreads, verbose, timings,
         )
+    if kernel != "wendland_c2":
+        raise ValueError("kernel must be 'cubic_spline' or 'wendland_c2'")
     extent = n * cell_size
     lengths = np.broadcast_to(_as_1d(h, len(coords), "h"), (len(coords),)) / extent
     weights = np.broadcast_to(
@@ -58,18 +57,15 @@ def _render(
     positions = [(coords[:, axis] - origin[axis]) / extent for axis in range(dim)]
     if any(not np.isfinite(axis).all() for axis in positions):
         raise ValueError("coords must be finite")
-    if periodic or (dim == 2 and kernel == "wendland_c2"):
-        gamma = (
-            KERNEL_GAMMA if kernel == "cubic_spline" else _wendland._kernel.kernel_gamma
-        )
-        if np.any(lengths * gamma > 1):
+    if periodic or dim == 2:
+        if np.any(lengths * _wendland._kernel.kernel_gamma > 1):
             raise ValueError("periodic support radius cannot exceed the box width")
     if periodic:
         positions = [axis % 1.0 for axis in positions]
     if dim == 2:
-        # Cubic projection ignores z. Wendland samples a periodic column,
+        # Wendland samples a periodic column,
         # preserving the particle's phase relative to the voxel centres.
-        if kernel == "wendland_c2" and coords.shape[1] >= 3:
+        if coords.shape[1] >= 3:
             z = coords[:, 2] / extent
             if not np.isfinite(z).all():
                 raise ValueError("Wendland z coordinates must be finite")
@@ -77,36 +73,20 @@ def _render(
         else:
             positions.append(np.full(len(coords), 0.5))
     with numba_threads(nthreads):
-        if kernel == "cubic_spline":
-            output = tiled(
-                *positions,
-                weights,
-                lengths,
-                n,
-                dim,
-                get_num_threads(),
-                periodic,
-                pic_threshold,
-                verbose=verbose,
-                timings=timings,
-            ).reshape(shape)
-        elif kernel == "wendland_c2":
-            render = _wendland.render_2d if dim == 2 else _wendland.render_3d
-            output = render(
-                *positions,
-                weights,
-                lengths,
-                n,
-                box_x=float(periodic),
-                box_y=float(periodic),
-                box_z=1.0 if dim == 2 else float(periodic),
-                verbose=verbose,
-                timings=timings,
-            )
-            if dim == 2:
-                output /= n
-        else:
-            raise ValueError("kernel must be 'cubic_spline' or 'wendland_c2'")
+        render = _wendland.render_2d if dim == 2 else _wendland.render_3d
+        output = render(
+            *positions,
+            weights,
+            lengths,
+            n,
+            box_x=float(periodic),
+            box_y=float(periodic),
+            box_z=1.0 if dim == 2 else float(periodic),
+            verbose=verbose,
+            timings=timings,
+        )
+        if dim == 2:
+            output /= n
     output /= extent**dim
     return output
 
