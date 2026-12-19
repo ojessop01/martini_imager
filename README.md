@@ -198,13 +198,10 @@ values was below 1.3 × 10⁻¹⁷. The reference for each box was the
 32-thread MARTINI volume. No other compute steps were active on mad11
 when either sweep started.
 
-The previous implementation assigned one fixed slab to each worker.
-The current version prepares particles in parallel and assigns 32 × 32
+`render_tiled` prepares particles in parallel and assigns 32 × 32
 tiles dynamically. Each tile owns complete columns along z. The inner
 loop visits only the segment of each column inside the kernel sphere,
 splitting at periodic boundaries to keep writes contiguous.
-
-![Previous slab and current tiled volume times. At 32 threads the L25m5 time fell from 62.05 to 3.83 seconds.](docs/volume-before-after.png)
 
 ![Wall time for MARTINI and tiled 512³ volume rendering on L25m6 and L25m5, from 4 to 32 threads.](docs/volume-runtime.png)
 
