@@ -226,6 +226,21 @@ of 2 means tiled takes half as long.
 
 ![Ratio of MARTINI wall time to tiled wall time for projection and volume rendering on both snapshots.](docs/relative-speed.png)
 
+### Peak memory
+
+Each measurement is the peak resident memory of a fresh process, including
+input arrays, setup, working buffers and the output grid. Both renderers
+used 32 threads on COSMA's mad12, with no other compute steps active at
+launch. The snapshots, grid sizes, kernels and particle-in-cell thresholds
+match the runtime benchmarks above.
+
+| Snapshot | Render | MARTINI (GiB) | Tiled (GiB) | Peak memory saved |
+| --- | --- | ---: | ---: | ---: |
+| L25m6 | 1024² projection | 5.67 | 3.19 | 44% |
+| L25m6 | 512³ volume | 6.74 | 4.53 | 33% |
+| L25m5 | 1024² projection | 41.85 | 25.47 | 39% |
+| L25m5 | 512³ volume | 45.14 | 29.63 | 34% |
+
 ### Attribution
 
 The vendored code under `martini_imager/_wendland` derives from
